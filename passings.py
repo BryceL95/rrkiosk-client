@@ -1,5 +1,5 @@
 """
-rrkiosk.passings - durable passings queue for Relay and DualSlalom.
+rrkiosk.passings - durable passings queue for Relay, DualSlalom and CheckIn.
 
 Passings must never be lost:
   1. record_passing() writes the line to the firmware's local file first
@@ -240,7 +240,7 @@ class PassingSender(threading.Thread):
                     except Exception as e:
                         print(f"PassingSender on_result error: {e}")
                 continue
-            except api.AuthError:
+            except (api.AuthError, api.DeviceMismatch):
                 # The firmware's heartbeat handles re-pairing; keep the batch.
                 self.stop_event.wait(SEND_INTERVAL)
             except api.ApiError as e:

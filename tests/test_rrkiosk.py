@@ -7,6 +7,7 @@ The repo root is the package, so it is loaded under the name "rrkiosk"
 whatever the folder is called.
 """
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -28,7 +29,7 @@ rrkiosk = importlib.util.module_from_spec(_spec)
 sys.modules["rrkiosk"] = rrkiosk
 _spec.loader.exec_module(rrkiosk)
 
-from rrkiosk import api, log, passings, cli  # noqa: E402
+from rrkiosk import api, log, passings, uploads, cli  # noqa: E402
 
 TOKEN = "rrk_q3Zk8Tb1SECRETSECRETSECRET"
 DEVICE = "K-0147"
@@ -53,6 +54,16 @@ class Mock:
         self.reject_passings = False
         self.relay_unreachable = False
         self.capability_denied = False
+        self.capabilities = None        # GET /device "capabilities"
+        self.objects = {}               # S3 key -> list of versions (bytes)
+        self.object_meta = {}           # S3 key -> headers of the last PUT
+        self.upload_idem = {}           # key -> (status, reply)
+        self.upload_puts = 0
+        self.uploads_not_deployed = 0   # reply 404 this many times
+        self.upload_fail_after_store = 0
+        self.upload_rate_limit_once = False
+        self.upload_bad_sha_reply = False
+        self.mismatch_once = False      # 403 device_mismatch once
 
 
 M = Mock()
@@ -87,6 +98,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Device-ID") != DEVICE:
             self._err(403, "device_mismatch")
             return False
+        if M.mismatch_once:
+            M.mismatch_once = False
+            self._err(403, "device_mismatch")
+            return False
         return True
 
     def _body(self):
@@ -113,8 +128,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             return
         if p == "/device":
-            return self._send(200, {"device_id": DEVICE, "type": "relay",
-                                    "label": "Stage", "account_name": "Acme Timing"})
+            d = {"device_id": DEVICE, "type": "relay",
+                 "label": "Stage", "account_name": "Acme Timing"}
+            if M.capabilities is not None:
+                d["capabilities"] = M.capabilities
+            return self._send(200, d)
         self._err(404, "not_found")
 
     def do_POST(self):
@@ -168,6 +186,51 @@ class Handler(BaseHTTPRequestHandler):
                                {"stored": len(lines), "forwarded": True})
         self._err(404, "not_found")
 
+    def do_PUT(self):
+        p = self.path.replace("/kiosk/api/v1", "")
+        body = self._body()
+        if not self._auth():
+            return
+        M.upload_puts += 1
+        parts = p.split("/")             # ['', 'uploads', kind, cdk, uid]
+        if M.uploads_not_deployed > 0 or len(parts) < 2 or parts[1] != "uploads":
+            M.uploads_not_deployed = max(0, M.uploads_not_deployed - 1)
+            return self._err(404, "not_found")
+        if parts[2:3] != ["signatures"] or len(parts) != 5:
+            return self._err(400, "invalid_path")
+        if self.headers.get("X-Device-Type") != "checkin":
+            return self._err(403, "capability_denied")
+        key = self.headers.get("Idempotency-Key")
+        if not key:
+            return self._err(400, "bad_request")
+        if key in M.upload_idem:
+            status, reply = M.upload_idem[key]
+            return self._send(status, reply)
+        if M.upload_rate_limit_once:
+            M.upload_rate_limit_once = False
+            return self._err(429, "rate_limited", {"Retry-After": "1"})
+        if (self.headers.get("Content-Type") != "image/png"
+                or not body.startswith(b"\x89PNG\r\n\x1a\n")):
+            return self._err(400, "invalid_image")
+        if len(body) > 2 * 1024 * 1024:
+            return self._err(413, "too_large")
+        sha = hashlib.sha256(body).hexdigest()
+        if self.headers.get("X-Content-SHA256") != sha:
+            return self._err(400, "checksum_mismatch")
+        obj = f"signatures/{parts[3]}/{parts[4]}.png"
+        replaced = obj in M.objects
+        M.objects.setdefault(obj, []).append(body)
+        M.object_meta[obj] = dict(self.headers)
+        status = 200 if replaced else 201
+        reply = {"key": obj, "size": len(body),
+                 "sha256": "0" * 64 if M.upload_bad_sha_reply else sha,
+                 "replaced": replaced}
+        M.upload_idem[key] = (status, reply)
+        if M.upload_fail_after_store > 0:
+            M.upload_fail_after_store -= 1
+            return self._err(503, "unavailable")
+        return self._send(status, reply)
+
 
 class Base(unittest.TestCase):
     @classmethod
@@ -195,11 +258,16 @@ class Base(unittest.TestCase):
         log.configure(log_dir=os.path.join(self.work, "logs"))
         passings.configure(queue_dir=os.path.join(self.work, "passings"))
         passings.BATCH_SIZE = 500
+        uploads.SEND_INTERVAL = 0.1
+        self._orig_nd = uploads.NOT_DEPLOYED_RETRY
+        self.addCleanup(setattr, uploads, "NOT_DEPLOYED_RETRY", self._orig_nd)
+        uploads.configure(queue_dir=os.path.join(self.work, "uploads"))
 
     def tearDown(self):
         self.stop.set()
         log.wake_sender()
         passings.wake_sender()
+        uploads.wake_sender()
         for t in threading.enumerate():
             if t.name.startswith("rrkiosk-"):
                 t.join(3)
@@ -419,11 +487,216 @@ class TestPassings(Base):
         self.assertTrue(sender.denied)
         self.assertEqual(passings.queue_length(), 1)
 
+    def test_device_mismatch_does_not_stop_sender(self):
+        M.mismatch_once = True
+        passings.record_passing("000123", "a")
+        self.give_token()
+        sender = passings.PassingSender(self.stop)
+        sender.start()
+        self.assertTrue(self.wait_for(lambda: passings.queue_length() == 0))
+        self.assertFalse(sender.denied)
+
+    def test_checkin_chip_file_lines(self):
+        self.configure(device_type="checkin")
+        fid = api.safe_id("HYX-DAL-2026/SAT", 54) + "_3"
+        self.assertEqual(fid, "HYX-DAL-2026-SAT_3")
+        passings.record_passing(fid, "v1,1,2026-12-15T14:01:05.120Z,CHIP,ZHDCE55,1043,a3f1c2,0")
+        self.give_token()
+        passings.PassingSender(self.stop).start()
+        self.assertTrue(self.wait_for(lambda: passings.queue_length() == 0))
+        self.assertEqual(M.headers[-1]["X-Device-Type"], "checkin")
+        self.assertTrue(M.stored_passings[0].startswith("HYX-DAL-2026-SAT_3|v1,1,"))
+
     def test_invalid_input(self):
         with self.assertRaises(passings.InvalidPassing):
             passings.record_passing("../etc", "a")
         with self.assertRaises(passings.InvalidPassing):
             passings.record_passing("000123", "  ")
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+
+
+class TestUploads(Base):
+    def setUp(self):
+        super().setUp()
+        self.configure(device_type="checkin")
+        uploads.configure()
+        self.results, self.failed = [], []
+
+    def png(self, name="sig.png", data=PNG):
+        path = os.path.join(self.work, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def record(self, uid="a3f1c2", data=PNG, name="sig.png", meta=None):
+        return uploads.record_upload(
+            "signatures", ["HYX-DAL-2026-SAT", uid], self.png(name, data),
+            meta if meta is not None else
+            {"X-Captured-At": "2026-12-15T14:03:24.900Z",
+             "X-Transponder": "ZHDCE55", "X-Bib": "1043",
+             "X-Comp-Day-Key": "HYX-DAL-2026/SAT"})
+
+    def start(self):
+        self.give_token()
+        s = uploads.UploadSender(
+            self.stop, on_result=lambda i, st, r: self.results.append((st, r)),
+            on_failed=lambda i, e: self.failed.append(e))
+        with redirect_stdout(io.StringIO()):
+            s.start()
+        return s
+
+    def drained(self):
+        return self.wait_for(lambda: uploads.queue_length() == 0)
+
+    def test_201_new_object_with_metadata(self):
+        self.record()
+        self.start()
+        self.assertTrue(self.drained())
+        key = "signatures/HYX-DAL-2026-SAT/a3f1c2.png"
+        self.assertEqual(M.objects[key], [PNG])
+        h = M.object_meta[key]
+        self.assertEqual(h["Content-Type"], "image/png")
+        self.assertEqual(h["X-Transponder"], "ZHDCE55")
+        self.assertEqual(h["X-Comp-Day-Key"], "HYX-DAL-2026/SAT")
+        self.assertEqual(h["X-Device-Type"], "checkin")
+        self.assertEqual(self.results[0][0], 201)
+        self.assertFalse(self.results[0][1]["replaced"])
+        self.assertEqual(os.listdir(uploads.QUEUE_DIR), ["failed"])
+
+    def test_200_replace_and_capture_order(self):
+        self.record(name="a.png")
+        self.record(name="b.png", data=PNG + b"2")
+        self.start()
+        self.assertTrue(self.drained())
+        key = "signatures/HYX-DAL-2026-SAT/a3f1c2.png"
+        self.assertEqual(M.objects[key], [PNG, PNG + b"2"])
+        self.assertEqual([r[0] for r in self.results], [201, 200])
+        self.assertTrue(self.results[1][1]["replaced"])
+
+    def test_lost_reply_replayed_key_no_duplicate(self):
+        M.upload_fail_after_store = 1     # stored, then the reply is lost
+        self.record()
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(len(M.objects["signatures/HYX-DAL-2026-SAT/a3f1c2.png"]), 1)
+        self.assertEqual(len(M.upload_idem), 1)
+        self.assertEqual(M.upload_puts, 2)
+        self.assertEqual(self.results[0][0], 201)   # original reply replayed
+
+    def test_key_survives_restart(self):
+        self.record()
+        with open(glob_one(uploads.QUEUE_DIR, "*.json")) as f:
+            key = json.load(f)["key"]
+        # Half-written item from a crash is cleaned up, the complete one kept.
+        open(os.path.join(uploads.QUEUE_DIR, "99999999999999999999-000001.data"), "wb").close()
+        open(os.path.join(uploads.QUEUE_DIR, "x.json.tmp"), "wb").close()
+        uploads.configure()
+        self.assertEqual(sorted(os.listdir(uploads.QUEUE_DIR))[-1], "failed")
+        self.assertEqual(len(os.listdir(uploads.QUEUE_DIR)), 3)
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(list(M.upload_idem), [key])
+
+    def test_400_moves_to_failed(self):
+        self.record(data=b"not a png", name="bad.png")
+        self.record(uid="next")
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(self.failed, ["invalid_image"])
+        self.assertEqual(uploads.failed_count(), 1)
+        self.assertIn("signatures/HYX-DAL-2026-SAT/next.png", M.objects)
+        with open(glob_one(uploads.failed_dir(), "*.json")) as f:
+            self.assertEqual(json.load(f)["error"], "invalid_image")
+        with open(glob_one(uploads.failed_dir(), "*.data"), "rb") as f:
+            self.assertEqual(f.read(), b"not a png")
+
+    def test_413_moves_to_failed(self):
+        self.record(data=PNG + b"\x00" * (2 * 1024 * 1024))
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(self.failed, ["too_large"])
+
+    def test_sha256_mismatch_in_reply_keeps_file(self):
+        M.upload_bad_sha_reply = True
+        self.record()
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(self.failed, ["sha256_mismatch"])
+        self.assertEqual(uploads.failed_count(), 1)
+
+    def test_404_not_deployed_slow_retry(self):
+        uploads.NOT_DEPLOYED_RETRY = 1.0
+        M.uploads_not_deployed = 1
+        self.record()
+        s = self.start()
+        self.assertTrue(self.wait_for(lambda: s.not_deployed, 5))
+        time.sleep(0.5)
+        self.assertEqual(M.upload_puts, 1)         # waits, no fast retry
+        self.assertEqual(uploads.queue_length(), 1)
+        self.assertTrue(self.drained())
+        self.assertFalse(s.not_deployed)
+
+    def test_429_and_5xx_backoff(self):
+        M.upload_rate_limit_once = True
+        M.upload_fail_after_store = 1
+        self.record()
+        self.start()
+        self.assertTrue(self.drained())
+        self.assertEqual(len(M.objects), 1)
+
+    def test_capability_denied_keeps_queue(self):
+        self.configure(device_type="presenter")
+        self.record()
+        s = self.start()
+        s.join(5)
+        self.assertTrue(s.denied)
+        self.assertEqual(uploads.queue_length(), 1)
+
+    def test_waits_for_token(self):
+        self.record()
+        uploads.UploadSender(self.stop).start()
+        time.sleep(0.5)
+        self.assertEqual(M.upload_puts, 0)
+        self.give_token()
+        self.assertTrue(self.drained())
+
+    def test_header_values_percent_encoded(self):
+        self.record(meta={"X-Comp-Day-Key": "Zürich 50%", "X-Bib": ""})
+        self.start()
+        self.assertTrue(self.drained())
+        h = M.object_meta["signatures/HYX-DAL-2026-SAT/a3f1c2.png"]
+        self.assertEqual(h["X-Comp-Day-Key"], "Z%C3%BCrich 50%25")
+        self.assertEqual(h["X-Bib"], "")
+
+    def test_invalid_input(self):
+        path = self.png()
+        with self.assertRaises(uploads.InvalidUpload):
+            uploads.record_upload("signatures", ["../x", "a"], path)
+        with self.assertRaises(uploads.InvalidUpload):
+            uploads.record_upload("signatures", ["a", "b"], path,
+                                  {"X-Content-SHA256": "x"})
+        with self.assertRaises(uploads.InvalidUpload):
+            uploads.record_upload("signatures", [], path)
+        self.assertEqual(uploads.queue_length(), 0)
+
+    def test_safe_id_and_capabilities(self):
+        self.assertEqual(api.safe_id("HYX-DAL-2026/SAT"), "HYX-DAL-2026-SAT")
+        self.assertEqual(api.safe_id(""), "default")
+        self.assertEqual(api.safe_id("bib-1043"), "bib-1043")
+        self.assertEqual(len(api.safe_id("x" * 100, 54)), 54)
+        self.give_token()
+        self.assertIsNone(api.device_capabilities())
+        M.capabilities = ["heartbeat", "uploads:signatures"]
+        self.assertIn("uploads:signatures", api.device_capabilities())
+
+
+def glob_one(folder, pattern):
+    import glob
+    found = glob.glob(os.path.join(folder, pattern))
+    assert len(found) == 1, found
+    return found[0]
 
 
 class TestCli(Base):

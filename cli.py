@@ -94,6 +94,12 @@ def cmd_status(args):
         if os.path.exists(passings.failed_file()):
             with open(passings.failed_file()) as f:
                 print(f"Failed passings {sum(1 for _ in f)} lines ({passings.failed_file()})")
+    if d.get("uploads_dir"):
+        from . import uploads
+        uploads.QUEUE_DIR = d["uploads_dir"]
+        print(f"Upload queue    {uploads.queue_length()} files ({uploads.QUEUE_DIR})")
+        if uploads.failed_count():
+            print(f"Failed uploads  {uploads.failed_count()} files ({uploads.failed_dir()})")
     if api.has_token() and args.check:
         try:
             info = api.get_device()

@@ -11,9 +11,11 @@ Rules (from "Kiosk firmware: REST API and pairing migration"):
 Call configure() once at start-up, before any other function.
 """
 
+import hashlib
 import json
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -34,6 +36,9 @@ TOKEN_FILE = "/etc/rrkiosk/token"
 SETTINGS_CACHE = os.path.abspath("settings_cache.json")
 
 VALID_TYPES = ("transponder", "presenter", "checkin", "relay", "dualslalom")
+
+PATH_PART_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SAFE_ID_BAD = re.compile(r"[^A-Za-z0-9_-]")
 
 _token = None
 _token_mtime = None
@@ -462,9 +467,30 @@ def send_logs(lines, idempotency_key):
     return resp.json().get("accepted", len(lines))
 
 
+def device_capabilities(device=None):
+    """
+    The "capabilities" list from GET /device (e.g. ["heartbeat", "logs",
+    "passings", "uploads:signatures"]), or None if the server doesn't send one.
+    None means: start the senders anyway and go by their 403/404 replies.
+    """
+    device = get_device() if device is None else device
+    caps = device.get("capabilities")
+    return list(caps) if isinstance(caps, list) else None
+
+
+def safe_id(value, max_len=64, default="default"):
+    """
+    Make a value safe for a fileId or an upload path part: every character
+    outside A-Z a-z 0-9 _ - becomes '-', cut to max_len. Empty -> default.
+    Check-in uses safe_id(CompDayKey, 54) so f"{cdk}_{n}" stays within 64.
+    """
+    value = SAFE_ID_BAD.sub("-", str(value if value is not None else ""))
+    return value[:max_len] or default
+
+
 def send_passings(file_id, lines, idempotency_key):
     """
-    POST /passings/{fileId} (Relay and DualSlalom only, max 500 lines).
+    POST /passings/{fileId} (Relay, DualSlalom and CheckIn, max 500 lines).
     201 and 202 both count as delivered: the server retries forwarding itself.
     Returns the reply body. Use rrkiosk.passings for the durable queue.
     """
@@ -473,3 +499,28 @@ def send_passings(file_id, lines, idempotency_key):
                     headers={"Content-Type": "text/plain; charset=utf-8",
                              "Idempotency-Key": idempotency_key})
     return resp.json()
+
+
+def upload(kind, path_parts, body, headers, idempotency_key):
+    """
+    PUT /uploads/{kind}/{part}/{part}... with the raw file as the body.
+
+    headers: Content-Type and the metadata headers (X-Captured-At, ...).
+    X-Content-SHA256 is computed here from the body. Every path part must match
+    ^[A-Za-z0-9_-]{1,64}$ (use safe_id()). Returns (status, reply body):
+    201 = new object, 200 = an existing one replaced. Use rrkiosk.uploads for
+    the durable queue.
+    """
+    for part in [kind, *path_parts]:
+        if not PATH_PART_RE.match(str(part)):
+            raise ValueError(f"Invalid upload path part: {part!r}")
+    h = dict(headers or {})
+    h["X-Content-SHA256"] = hashlib.sha256(body).hexdigest()
+    h["Idempotency-Key"] = idempotency_key
+    resp = _request("PUT", "/uploads/" + "/".join(str(p) for p in [kind, *path_parts]),
+                    data=body, headers=h)
+    try:
+        reply = resp.json()
+    except ValueError:
+        reply = {}
+    return resp.status_code, reply

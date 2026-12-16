@@ -2,19 +2,20 @@
 
 Shared client for the RRdev Kiosk REST API (`https://rrdev.brycelongacre.com/kiosk/api/v1`), used by every kiosk firmware: Transponder, Presenter, CheckIn, Relay and DualSlalom.
 
-It covers pairing, the device token, the heartbeat and settings, logs and passings. Each kiosk repo includes it as a **git submodule at `rrkiosk/`**, pinned to a release tag.
+It covers pairing, the device token, the heartbeat and settings, logs, passings and file uploads. Each kiosk repo includes it as a **git submodule at `rrkiosk/`**, pinned to a release tag.
 
 ```python
-from rrkiosk import api, log, passings, tokendir
+from rrkiosk import api, log, passings, uploads, tokendir
 from rrkiosk.log import log_event
 print(rrkiosk.__version__)
 ```
 
 | Module | What it does |
 |---|---|
-| `api` | `configure()`, `pair()`, `heartbeat()`, `get_settings()`, `send_logs()`, `send_passings()`, the token file and settings cache, error classes |
+| `api` | `configure()`, `pair()`, `heartbeat()`, `get_settings()`, `send_logs()`, `send_passings()`, `upload()`, `device_capabilities()`, `safe_id()`, the token file and settings cache, error classes |
 | `log` | `log_event()` (the 11-field line, a local `{log_type}.txt` copy, the queue) and the `LogSender` thread |
-| `passings` | `record_passing()` (local file first, then a durable queue) and the `PassingSender` thread (Relay, DualSlalom) |
+| `passings` | `record_passing()` (local file first, then a durable queue) and the `PassingSender` thread (Relay, DualSlalom, CheckIn chip files) |
+| `uploads` | `record_upload()` (copies the file into a durable queue) and the `UploadSender` thread: files go to S3 through `PUT /uploads/{kind}/…` (CheckIn signatures) |
 | `tokendir` | `ensure_token_dir()` (for launchers) and `choose_token_file()` |
 | `cli` | `rrkiosk pair`, `rrkiosk status [--check]`, `rrkiosk unpair` |
 | `install/setup.sh` | Sourced by each kiosk's `install.sh`: creates `/etc/rrkiosk` and installs the `rrkiosk` command |
@@ -85,6 +86,17 @@ log.LogSender().start()
   passings.PassingSender().start()
   passings.record_passing(file_id, line)               # instead of the HTTP call
   ```
+- **CheckIn chip files** (`/rrPiKiosk/api/tlog/`): replace the Save File upload with one `passings.record_passing(file_id, line)` per accepted chip, `file_id = f"{api.safe_id(CompDayKey, 54)}_{n}"`. Line format and server rules: `docs/api-requirements-checkin.md` §1. After `403 capability_denied` the sender stops (`sender.denied`); start a new `PassingSender` after the next successful heartbeat.
+- **Direct S3 uploads (boto3)** (CheckIn signatures): delete the AWS keys and replace the upload with
+  ```python
+  uploads.configure(queue_dir=os.path.join(BASE_DIR, "uploads"))
+  uploads.UploadSender(on_failed=lambda item, err: log_event("WARN", "UPLOAD_FAILED", f"id={item['id']} error={err}")).start()
+  uploads.record_upload("signatures", [api.safe_id(comp_day_key), api.safe_id(uid or f"bib-{bib}")],
+                        png_path, {"X-Captured-At": captured_at_utc, "X-Transponder": chip,
+                                   "X-Bib": bib, "X-Comp-Day-Key": comp_day_key})
+  ```
+  Metadata values may be any text; anything outside printable ASCII, and `%`, is percent-encoded. A `404` (endpoint not live yet) keeps the queue and retries every 10 minutes (`sender.not_deployed`). `400`, `413` or a reply whose `sha256` differs from the file move the item to `{queue_dir}/failed/` and call `on_failed`. Like `PassingSender`, the sender stops on `403 capability_denied` (`sender.denied`).
+- **Capabilities:** `api.device_capabilities()` returns the `capabilities` list from `GET /device`, or `None` when the server doesn't send one (then start every sender and go by their replies).
 - **While there is no token:** keep calling the old URLs, as today, so an event in progress isn't interrupted. Stop calling them as soon as `api.has_token()` is true. A 410 from an old URL means the device must be paired.
 
 ### 4. Pairing
@@ -101,7 +113,7 @@ log.LogSender().start()
   Copy `update_repo()` from pi-kiosk-presenter.
 - **`install.sh`:** run `git submodule update --init --recursive`, then `source "$PROJECT_DIR/rrkiosk/install/setup.sh"`.
 - **`push_release.sh`:** copy the rrkiosk guard. It refuses to release unless `rrkiosk/` is clean and its pin is exactly on a published `v*` tag. After merging main into stable it runs `git submodule update --init`.
-- **`.gitignore`:** add `/token`, `/device.json`, `/settings_cache.json`, `/logs/` and `/passings/`.
+- **`.gitignore`:** add `/token`, `/device.json`, `/settings_cache.json`, `/logs/`, `/passings/` and `/uploads/`.
 
 ## Files on the device
 | File | Purpose |
@@ -113,3 +125,5 @@ log.LogSender().start()
 | `<queue_dir>/passings_queue.txt` | Passings waiting to be sent (never capped) |
 | `<queue_dir>/passings_pending.json` | The batch being sent and its Idempotency-Key |
 | `<queue_dir>/passings_failed.txt` | Batches the server rejected with 400 |
+| `<uploads_dir>/{id}.data` + `{id}.json` | A queued upload and its sidecar (path, metadata, SHA-256, Idempotency-Key) |
+| `<uploads_dir>/failed/` | Uploads rejected with 400/413 or a SHA-256 mismatch, with the reason in the sidecar |

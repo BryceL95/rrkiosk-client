@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.0 (2026-12-15)
+- uploads: new durable upload queue and `UploadSender` thread for files sent to S3 through `PUT /uploads/{kind}/...` (CheckIn signatures; no AWS keys on devices). 404 retries every 10 min; 400, 413 and a SHA-256 mismatch move the file to `failed/`; stops on 403 capability_denied.
+- api: `upload()` (computes `X-Content-SHA256`), `safe_id()` for fileIds and upload path parts, `device_capabilities()` for the optional `capabilities` list in `GET /device`.
+- passings: CheckIn chip files are sent through the same queue (`POST /passings/{fileId}` with device type `checkin`).
+- passings: fix: `403 device_mismatch` no longer stops `PassingSender`; the batch is kept until the device is paired again.
+- cli: `rrkiosk status` shows the upload queue and failed uploads.
+- docs: `docs/api-requirements-checkin.md`, the server requirements from the check-in kiosk.
+
 ## v1.0.0 (2026-12-14)
 - First release, moved out of pi-kiosk-presenter (rrkiosk_api.py and rrkiosk_log.py become rrkiosk.api and rrkiosk.log).
 - api: pairing, heartbeat with ETag settings cache, settings, logs and passings calls, plus error classes.
