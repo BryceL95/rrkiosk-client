@@ -9,6 +9,10 @@ Rules (from "Kiosk firmware: REST API and pairing migration"):
   * The token file is written atomically with mode 0600.
 
 Call configure() once at start-up, before any other function.
+
+Events for the log (PAIRED, TOKEN_REVOKED, SETTINGS_CHANGED, SERVER_UNREACHABLE,
+SERVER_RESTORED) are reported to listeners added with add_listener(); rrkiosk.log
+registers one, so this module never imports it.
 """
 
 import hashlib
@@ -19,6 +23,7 @@ import re
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 
 import requests
 
@@ -48,6 +53,38 @@ _device_file_lock = threading.Lock()
 _local = threading.local()          # one requests.Session per thread
 _base_headers = {}
 
+UNREACHABLE_AFTER = 300             # s of failed heartbeats before SERVER_UNREACHABLE
+
+_listeners = []
+_revoked_token = None               # token already reported as TOKEN_REVOKED
+_down_lock = threading.Lock()
+_down_since = None                  # (wall time, monotonic) of the first failure
+_down_reported = False
+
+
+# ---------------------------------------------------------------------------
+# Listeners
+# ---------------------------------------------------------------------------
+
+def add_listener(fn):
+    """fn(event, **values) is called for: paired, token_revoked,
+    settings_changed, server_unreachable, server_restored."""
+    if fn not in _listeners:
+        _listeners.append(fn)
+
+
+def remove_listener(fn):
+    if fn in _listeners:
+        _listeners.remove(fn)
+
+
+def _notify(event, **values):
+    for fn in list(_listeners):
+        try:
+            fn(event, **values)
+        except Exception as e:
+            print(f"rrkiosk: listener error on {event}: {type(e).__name__}: {e}")
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -62,6 +99,7 @@ def configure(device_id, device_type, fw, hw, token_file=None,
     """
     global DEVICE_ID, DEVICE_TYPE, DEVICE_FW, DEVICE_HW
     global TOKEN_FILE, SETTINGS_CACHE, API_BASE, _base_headers
+    global _revoked_token, _down_since, _down_reported
 
     if device_type not in VALID_TYPES:
         raise ValueError(f"Unknown device type: {device_type}")
@@ -82,6 +120,9 @@ def configure(device_id, device_type, fw, hw, token_file=None,
         "X-Device-Type": DEVICE_TYPE,
         "User-Agent": f"rrkiosk-{DEVICE_TYPE}/{DEVICE_FW} rrkiosk-client/{__version__}",
     }
+    _revoked_token = None
+    with _down_lock:
+        _down_since, _down_reported = None, False
     load_token()
     if write_device_file:
         update_device_file(
@@ -225,7 +266,16 @@ def load_token():
 def _refresh_token():
     """Reload the token if another process (rrkiosk pair) changed the file."""
     if _file_mtime(TOKEN_FILE) != _token_mtime:
-        load_token()
+        old = _token
+        new = load_token()
+        if new and new != old:
+            # Saved by `rrkiosk pair`, which leaves the account in device.json.
+            try:
+                d = read_device_file()
+            except (OSError, ValueError):
+                d = {}
+            _notify("paired", account=d.get("paired_account", ""),
+                    label=d.get("paired_label", ""), method="cli")
 
 
 def save_token(token):
@@ -295,8 +345,24 @@ def _request(method, path, auth=True, **kwargs):
         # Never include the request (it carries the token) in the error.
         raise ApiError(None, "network_error", type(e).__name__) from None
     if resp.status_code >= 400:
-        _raise_for(resp)
+        try:
+            _raise_for(resp)
+        except (AuthError, DeviceMismatch) as e:
+            if auth:
+                _token_refused(token, e)
+            raise
     return resp
+
+
+def _token_refused(token, e):
+    """Report TOKEN_REVOKED once per token, however many calls are refused."""
+    global _revoked_token
+    with _token_lock:
+        if token == _revoked_token:
+            return
+        _revoked_token = token
+    reason = "device_mismatch" if isinstance(e, DeviceMismatch) else "unauthorized"
+    _notify("token_revoked", reason=reason, error=e.code, status=e.status)
 
 
 # ---------------------------------------------------------------------------
@@ -327,7 +393,7 @@ def format_code(code):
     return code
 
 
-def pair(stop_event=None):
+def pair(stop_event=None, method="screen"):
     """
     Generator that runs pairing until a token is saved.
 
@@ -338,6 +404,7 @@ def pair(stop_event=None):
 
     The poll secret stays in this generator's memory only. Stops early (and
     returns) if a token appears from elsewhere, e.g. `rrkiosk pair`.
+    method ("screen" or "cli") goes into the PAIRED log record.
     """
     delays = backoff_delays()
     while not (stop_event and stop_event.is_set()):
@@ -371,7 +438,14 @@ def pair(stop_event=None):
                         return
                 continue            # network trouble: keep polling the same code
             if status == 200 and body.get("status") == "paired":
+                if method == "cli":
+                    # Before the token, so the running service finds the
+                    # account when it picks the token up and logs PAIRED.
+                    update_device_file(paired_account=body.get("account_name", ""),
+                                       paired_label=body.get("label", ""))
                 save_token(body["token"])
+                _notify("paired", account=body.get("account_name", ""),
+                        label=body.get("label", ""), method=method)
                 yield ("paired", body.get("account_name", ""),
                        body.get("label", ""))
                 return
@@ -410,15 +484,20 @@ def _save_cached_settings(settings, etag):
         os.replace(tmp, SETTINGS_CACHE)
 
 
-def _settings_reply(resp):
+def _settings_reply(resp, source):
     """Handles 200 / 304 for /heartbeat and /settings. Returns (settings, changed)."""
     cached, _ = load_cached_settings()
     if resp.status_code == 304:
         return cached, False
     body = resp.json()
     settings = body.get("settings") or {}
-    _save_cached_settings(settings, resp.headers.get("ETag"))
-    return settings, settings != cached
+    etag = resp.headers.get("ETag")
+    _save_cached_settings(settings, etag)
+    changed = settings != cached
+    if changed:
+        _notify("settings_changed", old=cached, new=settings, etag=etag,
+                source=source)
+    return settings, changed
 
 
 def _etag_header():
@@ -440,14 +519,46 @@ def heartbeat(ip, file_id=None):
     }
     if file_id is not None:
         body["fileID"] = file_id
-    resp = _request("POST", "/heartbeat", json=body, headers=_etag_header())
-    return _settings_reply(resp)
+    try:
+        resp = _request("POST", "/heartbeat", json=body, headers=_etag_header())
+    except ApiError as e:
+        if e.status is None or e.status >= 500:
+            _heartbeat_failed(e)
+        else:
+            _heartbeat_ok()         # the server answered
+        raise
+    _heartbeat_ok()
+    return _settings_reply(resp, "heartbeat")
+
+
+def _heartbeat_failed(e):
+    """SERVER_UNREACHABLE once heartbeats have failed for UNREACHABLE_AFTER s."""
+    global _down_since, _down_reported
+    with _down_lock:
+        if _down_since is None:
+            _down_since = (datetime.now(timezone.utc), time.monotonic())
+        if _down_reported or time.monotonic() - _down_since[1] < UNREACHABLE_AFTER:
+            return
+        _down_reported = True
+        since = _down_since[0]
+    _notify("server_unreachable",
+            since=since.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            error=e.code, status=e.status)
+
+
+def _heartbeat_ok():
+    global _down_since, _down_reported
+    with _down_lock:
+        reported, since = _down_reported, _down_since
+        _down_since, _down_reported = None, False
+    if reported:
+        _notify("server_restored", down_s=round(time.monotonic() - since[1], 1))
 
 
 def get_settings():
     """GET /settings without recording a heartbeat. Returns (settings, changed)."""
     resp = _request("GET", "/settings", headers=_etag_header())
-    return _settings_reply(resp)
+    return _settings_reply(resp, "settings")
 
 
 def get_device():
@@ -458,11 +569,19 @@ def new_idempotency_key():
     return str(uuid.uuid4())
 
 
-def send_logs(lines, idempotency_key):
-    """POST /logs. lines: list of log lines (max 100). Returns accepted count."""
+def send_logs(lines, idempotency_key, ndjson=None):
+    """
+    POST /logs. lines: list of log lines (max 100), all of one format.
+    v2 records (JSON objects) go as application/x-ndjson, v1 ';' lines as
+    text/plain. ndjson=None detects the format from the lines.
+    Returns the accepted count.
+    """
+    if ndjson is None:
+        ndjson = all(l.startswith("{") for l in lines)
+    ctype = "application/x-ndjson" if ndjson else "text/plain; charset=utf-8"
     resp = _request("POST", "/logs",
                     data="\n".join(lines).encode("utf-8"),
-                    headers={"Content-Type": "text/plain; charset=utf-8",
+                    headers={"Content-Type": ctype,
                              "Idempotency-Key": idempotency_key})
     return resp.json().get("accepted", len(lines))
 

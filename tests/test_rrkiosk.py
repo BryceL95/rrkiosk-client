@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -29,7 +30,7 @@ rrkiosk = importlib.util.module_from_spec(_spec)
 sys.modules["rrkiosk"] = rrkiosk
 _spec.loader.exec_module(rrkiosk)
 
-from rrkiosk import api, log, passings, uploads, cli  # noqa: E402
+from rrkiosk import api, log, passings, status, uploads, cli  # noqa: E402
 
 TOKEN = "rrk_q3Zk8Tb1SECRETSECRETSECRET"
 DEVICE = "K-0147"
@@ -64,6 +65,8 @@ class Mock:
         self.upload_rate_limit_once = False
         self.upload_bad_sha_reply = False
         self.mismatch_once = False      # 403 device_mismatch once
+        self.log_ctypes = []            # Content-Type of each POST /logs
+        self.reject_logs = 0            # reply 400 to this many log batches
 
 
 M = Mock()
@@ -167,6 +170,23 @@ class Handler(BaseHTTPRequestHandler):
             lines = body.decode().split("\n")
             if len(lines) > 100:
                 return self._err(413, "too_large")
+            ctype = self.headers.get("Content-Type", "")
+            M.log_ctypes.append(ctype.split(";")[0])
+            if M.reject_logs > 0:
+                M.reject_logs -= 1
+                return self._err(400, "bad_log")
+            if ctype == "application/x-ndjson":
+                for l in lines:
+                    try:
+                        if json.loads(l).get("v") != 2:
+                            return self._err(400, "bad_log")
+                    except ValueError:
+                        return self._err(400, "bad_log")
+            elif ctype.startswith("text/plain"):
+                if any(len(l.split(";")) != 11 for l in lines):
+                    return self._err(400, "bad_log")
+            else:
+                return self._err(415, "unsupported_media_type")
             return self._batch("logs", lines, 200, {"accepted": len(lines)})
         if p.startswith("/passings/"):
             if M.capability_denied:
@@ -255,7 +275,9 @@ class Base(unittest.TestCase):
         self.configure()
         log.SEND_INTERVAL = 0.1
         passings.SEND_INTERVAL = 0.1
-        log.configure(log_dir=os.path.join(self.work, "logs"))
+        log._new_session()
+        log.configure(log_dir=os.path.join(self.work, "logs"), boot=False,
+                      handle_exit=False, strict=True)
         passings.configure(queue_dir=os.path.join(self.work, "passings"))
         passings.BATCH_SIZE = 500
         uploads.SEND_INTERVAL = 0.1
@@ -280,6 +302,11 @@ class Base(unittest.TestCase):
 
     def give_token(self):
         api.save_token(TOKEN)
+
+    def records(self, code=None):
+        """v2 records waiting in the log queue (optionally one code)."""
+        out = [json.loads(l) for l in log._read_queue() if l.startswith("{")]
+        return [r for r in out if code is None or r["code"] == code]
 
     def wait_for(self, cond, timeout=15):
         end = time.time() + timeout
@@ -377,14 +404,23 @@ class TestApi(Base):
 
 
 class TestLogs(Base):
-    def test_line_format(self):
-        with redirect_stdout(io.StringIO()):
-            line = log.log_event("INFO", "BOOT", "fw=3.0.0; bad\nline")
+    def test_v1_line_format(self):
+        line = log.build_line("INFO", "BOOT", "fw=3.0.0; bad\nline")
         fields = line.split(";")
         self.assertEqual(len(fields), 11)
         self.assertEqual((fields[1], fields[2], fields[4], fields[5], fields[6]),
                          (DEVICE, "0", "relay", "INFO", "BOOT"))
+
+    def test_log_event_shim_writes_v2(self):
+        with redirect_stdout(io.StringIO()):
+            line = log.log_event("INFO", "URL_LOADED", "screen=1 url=https://x/a")
+        r = json.loads(line)
+        self.assertEqual((r["v"], r["code"], r["cat"], r["level"]),
+                         (2, "PAGE_LOADED", "activity", "INFO"))
+        self.assertEqual(r["data"], {"screen": "1", "url": "https://x/a",
+                                     "v1_code": "URL_LOADED"})
         self.assertTrue(os.path.exists(os.path.join(log.LOG_DIR, "INFO.txt")))
+        self.assertEqual(self.records(), [r])
 
     def test_sender_retries_without_duplicates(self):
         with redirect_stdout(io.StringIO()):
@@ -697,6 +733,396 @@ def glob_one(folder, pattern):
     found = glob.glob(os.path.join(folder, pattern))
     assert len(found) == 1, found
     return found[0]
+
+
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")
+
+
+class TestLogV2(Base):
+    def setUp(self):
+        super().setUp()
+        self.out = io.StringIO()
+        self._redirect = redirect_stdout(self.out)
+        self._redirect.__enter__()
+        self.addCleanup(self._redirect.__exit__, None, None, None)
+
+    # --- envelope ---------------------------------------------------------
+
+    def test_envelope_and_seq(self):
+        log.event("PAGE_LOADED", screen=1, url="https://x/a")
+        log.event("DISPLAY_MISSING", msg="Expected 2 screens,\n1 connected",
+                  expected=2, connected=["HDMI-1"])
+        a, b = self.records()
+        self.assertEqual(list(a), ["v", "ts", "seq", "session", "device", "type",
+                                   "fw", "client", "level", "cat", "code", "data"])
+        self.assertTrue(TS_RE.match(a["ts"]), a["ts"])
+        self.assertEqual((a["seq"], b["seq"]), (1, 2))
+        self.assertEqual(a["session"], b["session"])
+        self.assertEqual((a["device"], a["type"], a["fw"], a["client"]),
+                         (DEVICE, "relay", "3.0.0", rrkiosk.__version__))
+        self.assertEqual((b["level"], b["cat"]), ("WARN", "hardware"))
+        self.assertEqual(b["msg"], "Expected 2 screens, 1 connected")
+        self.assertEqual(b["data"], {"expected": 2, "connected": ["HDMI-1"]})
+        self.assertNotIn("msg", a)
+
+    def test_level_override_and_debug_is_local_only(self):
+        log.event("PAGE_LOADED", "DEBUG", screen=1, url="u")
+        self.assertEqual(log.queue_length(), 0)
+        with open(os.path.join(log.LOG_DIR, "DEBUG.txt")) as f:
+            self.assertNotIn('"seq"', f.read())
+        r = log.event("RR_API_FAILED", "ERROR", call="lookup", error="timeout")
+        self.assertEqual((r["seq"], r["level"]), (1, "ERROR"))
+
+    def test_strict_rejects_unknown_code_and_missing_keys(self):
+        with self.assertRaises(log.LogError):
+            log.event("NOT_A_CODE")
+        with self.assertRaises(log.LogError):
+            log.event("PAGE_FAILED", screen=1)            # url, error missing
+        with self.assertRaises(log.LogError):
+            log.event("PAGE_LOADED", "LOUD", screen=1, url="u")
+        self.assertEqual(log.queue_length(), 0)
+        log.STRICT = False
+        try:
+            r = log.event("NOT_A_CODE")
+        finally:
+            log.STRICT = True
+        self.assertEqual((r["cat"], r["level"]), ("unknown", "INFO"))
+
+    def test_deny_list_and_token_never_written(self):
+        self.give_token()
+        log.event("CHIP_RETURN", outcome="returned", uid="u1", bib="1043",
+                  Name="Jane Doe", data={"Location": "Dallas",
+                                         "nested": {"e-mail": "x", "EMAIL": "y",
+                                                    "ListApiKey": "k", "ok": 1}},
+                  note=f"token {TOKEN}")
+        r = self.records()[0]
+        self.assertEqual(r["data"]["nested"], {"e-mail": "x", "ok": 1}
+                         if not log.is_denied_key("e-mail") else {"ok": 1})
+        for key in ("Name", "Location"):
+            self.assertNotIn(key, r["data"])
+        self.assertEqual((r["data"]["uid"], r["data"]["bib"]), ("u1", "1043"))
+        raw = "".join(log._read_queue())
+        self.assertNotIn(TOKEN, raw)
+        self.assertNotIn("Jane", raw)
+        self.assertIn("rrk_q3Zk8Tb1...", raw)
+
+    def test_registry_is_consistent(self):
+        for code, info in log.CODES.items():
+            self.assertRegex(code, r"^[A-Z][A-Z0-9_]+$")
+            self.assertIn(info["cat"], log.CATEGORIES, code)
+            self.assertIn(info["level"], log.LEVELS, code)
+            self.assertTrue(info["description"], code)
+            for key in info["data"]:
+                self.assertFalse(log.is_denied_key(key),
+                                 f"{code} requires deny-listed key {key}")
+        legacy = log.REGISTRY["legacy"]
+        for v1, m in legacy["codes"].items():
+            self.assertIn(m["code"], log.CODES, v1)
+            self.assertIn(m.get("level", "INFO"), log.LEVELS, v1)
+        for m in legacy["types"].values():
+            self.assertIn(m["code"], log.CODES)
+        for key in log.REGISTRY["indexed_keys"]:
+            self.assertIn(key, log.REGISTRY["standard_keys"])
+
+    # --- BOOT, SHUTDOWN, updates -----------------------------------------
+
+    def test_boot_is_seq_1_with_standard_keys(self):
+        with open(os.path.join(self.work, "passings", "passings_queue.txt"), "w") as f:
+            f.write("000123\ta\n000123\tb\n")
+        r = log.boot(device={"screens": ["HDMI-1"]}, handle_exit=False)
+        self.assertEqual((r["seq"], r["code"], r["cat"]), (1, "BOOT", "lifecycle"))
+        for key in log.CODES["BOOT"]["data"]:
+            self.assertIn(key, r["data"])
+        self.assertEqual(r["data"]["hw"], "Raspberry Pi 4")
+        self.assertFalse(r["data"]["paired"])
+        self.assertEqual(r["data"]["queue"], {"logs": 0, "passings": 2, "uploads": 0})
+        self.assertEqual(r["data"]["device"], {"screens": ["HDMI-1"]})
+        self.assertIsNone(log.boot(handle_exit=False))     # once per session
+        self.assertEqual(len(self.records("BOOT")), 1)
+
+    def test_configure_writes_boot(self):
+        log._new_session()
+        log.configure(handle_exit=False, boot_device={"debug": True})
+        log.configure(handle_exit=False)
+        boots = self.records("BOOT")
+        self.assertEqual(len(boots), 1)
+        self.assertEqual(boots[0]["seq"], 1)
+
+    def test_update_marker_becomes_update_applied(self):
+        project = os.path.dirname(api.TOKEN_FILE)   # token falls back to <project>/token
+        self.assertTrue(log.record_update(project, "abc123", "def456", "1.1.0", "1.2.0"))
+        r = log.boot(handle_exit=False)
+        self.assertEqual(r["data"]["boot_reason"], "update")
+        upd = self.records()[1]
+        self.assertEqual((upd["seq"], upd["code"]), (2, "UPDATE_APPLIED"))
+        self.assertEqual(upd["data"], {"from": "abc123", "to": "def456",
+                                       "client_from": "1.1.0", "client_to": "1.2.0"})
+        self.assertFalse(os.path.exists(log.update_marker_path()))
+
+    def test_update_failed_and_shutdown(self):
+        project = os.path.dirname(api.TOKEN_FILE)
+        log.record_update_failed(project, "submodule_update_failed", True)
+        r = log.boot(handle_exit=False)
+        self.assertNotEqual(r["data"]["boot_reason"], "update")
+        upd = self.records("UPDATE_FAILED")[0]
+        self.assertEqual(upd["data"], {"reason": "submodule_update_failed",
+                                       "rolled_back": True})
+        log.shutdown("test")
+        log.shutdown("again")
+        downs = self.records("SHUTDOWN")
+        self.assertEqual(len(downs), 1)
+        self.assertEqual(downs[0]["data"]["reason"], "test")
+        self.assertGreaterEqual(downs[0]["data"]["uptime_s"], 0)
+
+    # --- records the client writes itself --------------------------------
+
+    def test_paired_on_screen(self):
+        list(api.pair())
+        r = self.records("PAIRED")[0]
+        self.assertEqual(r["data"], {"account": "Acme Timing", "method": "screen",
+                                     "label": "Stage"})
+
+    def test_paired_by_cli_is_picked_up_by_service(self):
+        self.assertFalse(api.has_token())
+        # As `rrkiosk pair` does in its own process:
+        api.update_device_file(paired_account="Acme Timing", paired_label="Stage")
+        os.makedirs(os.path.dirname(api.TOKEN_FILE), exist_ok=True)
+        with open(api.TOKEN_FILE, "w") as f:
+            f.write(TOKEN)
+        self.assertTrue(api.has_token())
+        r = self.records("PAIRED")[0]
+        self.assertEqual((r["data"]["account"], r["data"]["method"]),
+                         ("Acme Timing", "cli"))
+
+    def test_token_revoked_once_with_reason(self):
+        self.give_token()
+        M.revoked = True
+        for _ in range(3):
+            with self.assertRaises(api.AuthError):
+                api.heartbeat("x")
+        revoked = self.records("TOKEN_REVOKED")
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(revoked[0]["data"]["reason"], "unauthorized")
+        self.assertEqual(revoked[0]["data"]["error"], "token_revoked")
+
+        M.revoked = False
+        self.configure(device_id="K-9999")
+        with self.assertRaises(api.DeviceMismatch):
+            api.heartbeat("x")
+        self.assertEqual(self.records("TOKEN_REVOKED")[-1]["data"]["reason"],
+                         "device_mismatch")
+
+    def test_settings_changed_lists_keys_hides_secrets(self):
+        self.give_token()
+        M.settings = {"PresenterUrl": "https://example.com/a",
+                      "UpdateApiKey": "SECRET-UPDATE", "ListApiKey": "SECRET-LIST"}
+        api.heartbeat("x")
+        api.heartbeat("x")                       # 304: no new record
+        M.etag = '"v2"'
+        M.settings = dict(M.settings, PresenterUrl="https://example.com/b")
+        api.heartbeat("x")
+        first, second = self.records("SETTINGS_CHANGED")
+        self.assertEqual(first["data"]["changed"],
+                         ["ListApiKey", "PresenterUrl", "UpdateApiKey"])
+        self.assertEqual(first["data"]["values"],
+                         {"PresenterUrl": "https://example.com/a"})
+        self.assertEqual((first["data"]["source"], first["data"]["etag"]),
+                         ("heartbeat", '"v1"'))
+        self.assertEqual(second["data"]["changed"], ["PresenterUrl"])
+        self.assertNotIn("SECRET", "".join(log._read_queue()))
+
+    def test_server_unreachable_then_restored(self):
+        self.give_token()
+        saved, after = api.API_BASE, api.UNREACHABLE_AFTER
+        api.UNREACHABLE_AFTER = 0
+        self.addCleanup(setattr, api, "UNREACHABLE_AFTER", after)
+        api.API_BASE = "http://127.0.0.1:1/kiosk/api/v1"
+        try:
+            for _ in range(2):
+                with self.assertRaises(api.ApiError):
+                    api.heartbeat("x")
+        finally:
+            api.API_BASE = saved
+        api.heartbeat("x")
+        api.heartbeat("x")
+        down = self.records("SERVER_UNREACHABLE")
+        self.assertEqual(len(down), 1)
+        self.assertEqual(down[0]["data"]["error"], "network_error")
+        self.assertTrue(TS_RE.match(down[0]["data"]["since"]))
+        self.assertEqual(len(self.records("SERVER_RESTORED")), 1)
+
+    def test_passings_rejected_and_denied_are_logged(self):
+        M.reject_passings = True
+        passings.record_passing("000123", "garbage")
+        self.give_token()
+        sender = passings.PassingSender(self.stop)
+        sender.start()
+        self.assertTrue(self.wait_for(lambda: self.records("PASSINGS_REJECTED")))
+        r = self.records("PASSINGS_REJECTED")[0]
+        self.assertEqual((r["level"], r["data"]),
+                         ("ERROR", {"file_id": "000123", "count": 1,
+                                    "error": "passing_invalid"}))
+        M.reject_passings = False
+        M.capability_denied = True
+        passings.record_passing("000124", "a")
+        sender.join(5)
+        self.assertTrue(sender.denied)
+        self.assertEqual(self.records("PASSINGS_DENIED")[0]["data"],
+                         {"file_id": "000124", "error": "capability_denied"})
+
+    def test_upload_failed_is_logged(self):
+        self.configure(device_type="checkin")
+        path = os.path.join(self.work, "bad.png")
+        with open(path, "wb") as f:
+            f.write(b"not a png")
+        item_id = uploads.record_upload("signatures", ["cdk", "uid1"], path)
+        self.give_token()
+        uploads.UploadSender(self.stop).start()
+        self.assertTrue(self.wait_for(lambda: self.records("UPLOAD_FAILED")))
+        r = self.records("UPLOAD_FAILED")[0]
+        self.assertEqual(r["data"], {"kind": "signatures", "id": item_id,
+                                     "reason": "invalid_image"})
+
+    def test_queue_trimmed_is_logged(self):
+        saved = log.QUEUE_CAP
+        log.QUEUE_CAP = 10
+        self.addCleanup(setattr, log, "QUEUE_CAP", saved)
+        log._appends_since_trim = 0
+        for i in range(500):
+            log.event("PASSING_RECORDED", file_id="000123", count=i)
+        trimmed = self.records("LOG_QUEUE_TRIMMED")
+        self.assertEqual(len(trimmed), 1)
+        self.assertEqual(trimmed[0]["data"], {"dropped": 490, "cap": 10})
+
+    # --- sender -----------------------------------------------------------
+
+    def test_sender_sends_v1_leftovers_as_text_then_ndjson(self):
+        for i in range(3):
+            log.enqueue(log.build_line("INFO", "BOOT", f"old={i}"))
+        log.event("PAGE_LOADED", screen=1, url="u")
+        log.enqueue(log.build_line("WARN", "URL_FAILED", "old"))
+        self.assertEqual(log.queue_counts(), {"v1": 4, "v2": 1})
+        self.give_token()
+        log.LogSender(self.stop).start()
+        self.assertTrue(self.wait_for(lambda: log.queue_length() == 0))
+        self.assertEqual(M.log_ctypes,
+                         ["text/plain", "application/x-ndjson", "text/plain"])
+        self.assertEqual(len(M.stored_logs), 5)
+
+    def test_rejected_batch_is_logged_once(self):
+        M.reject_logs = 100              # server refuses everything for a while
+        log.event("PAGE_LOADED", screen=1, url="u")
+        self.give_token()
+        log.LogSender(self.stop).start()
+        self.assertTrue(self.wait_for(lambda: len(M.log_ctypes) >= 2))
+        time.sleep(0.5)
+        self.assertEqual(len(M.log_ctypes), 2)      # no endless loop of notes
+        M.reject_logs = 0
+        log.event("PAGE_LOADED", screen=2, url="u")
+        self.assertTrue(self.wait_for(lambda: log.queue_length() == 0))
+        sent = [json.loads(l) for l in M.stored_logs]
+        self.assertEqual([r["code"] for r in sent], ["PAGE_LOADED"])
+
+    # --- v1 shim ------------------------------------------------------------
+
+    def test_shim_transponder_dispense_attempts(self):
+        code, level, data = log.map_v1("TRANSPONDER", "NO_SCAN,MISMATCH",
+                                       '{"Battery": 3.1, "ElapsedSecs": 12, '
+                                       '"AssignedUID": "u9", "FileName": "f.jpg"}',
+                                       "ZHDCE55", "QR1", "u1")
+        self.assertEqual((code, level), ("DISPENSE_ATTEMPT", "WARN"))
+        self.assertEqual(data, {"battery": 3.1, "elapsed_s": 12,
+                                "assigned_uid": "u9", "scan_file": "f.jpg",
+                                "transponder": "ZHDCE55", "qr": "QR1", "uid": "u1",
+                                "outcome": "rejected",
+                                "reasons": ["NO_SCAN", "MISMATCH"],
+                                "v1_code": "NO_SCAN,MISMATCH"})
+        code, level, data = log.map_v1("TRANSPONDER", "SUCCESS")
+        self.assertEqual((code, level, data["outcome"]),
+                         ("DISPENSE_ATTEMPT", "INFO", "ok"))
+        self.assertEqual(log.map_v1("INFO", "ASSIGNMENT_ERROR")[:2],
+                         ("CHECKIN_WRITE", "ERROR"))
+        self.assertEqual(log.map_v1("INFO", "SESSION_START",
+                                    '{"DeviceFW": "2.0", "LocalIP": "1.2.3.4"}'),
+                         ("BOOT", "INFO", {"fw": "2.0", "ip": "1.2.3.4",
+                                           "v1_code": "SESSION_START"}))
+
+    def test_shim_checkin_drops_names(self):
+        line = log.log_event("INFO", "CHECKIN_RETURNED", json.dumps(
+            {"CompDayKey": "HYX/SAT", "Bib": "1043", "Name": "Jane Doe",
+             "Location": "Dallas", "EventID": "123", "File": "f_1", "Count": 3}))
+        r = json.loads(line)
+        self.assertEqual((r["code"], r["data"]["outcome"]), ("CHIP_RETURN", "returned"))
+        self.assertEqual(r["data"], {"comp_day_key": "HYX/SAT", "bib": "1043",
+                                     "event_id": "123", "file_id": "f_1",
+                                     "count": 3, "outcome": "returned",
+                                     "v1_code": "CHECKIN_RETURNED"})
+        self.assertNotIn("Jane", "".join(log._read_queue()))
+
+    def test_shim_other_mappings(self):
+        self.assertEqual(log.map_v1("WARN", "TOKEN_REVOKED", "device_mismatch")[2],
+                         {"reason": "device_mismatch"})
+        self.assertEqual(log.map_v1("WARN", "TOKEN_REVOKED", "token_revoked")[2],
+                         {"reason": "unauthorized", "error": "token_revoked"})
+        self.assertEqual(log.map_v1("INFO", "SETTINGS_CHANGED",
+                                    "source=heartbeat keys=A,B")[2],
+                         {"source": "heartbeat", "changed": ["A", "B"]})
+        self.assertEqual(log.map_v1("INFO", "STATUS_OK",
+                                    "operational, no errors")[2],
+                         {"details": "operational, no errors"})
+        self.assertEqual(log.map_v1("WARN", "USB_BOX_POWERLOSS_FAILED")[:2],
+                         ("TIMING_BOX_CONFIG", "WARN"))
+        code, level, data = log.map_v1("CUSTOM", "SOMETHING_NEW", "x=1")
+        self.assertEqual((code, level, data), ("SOMETHING_NEW", "INFO",
+                                               {"x": "1", "v1_type": "CUSTOM"}))
+        # Unknown v1 codes are written, never raise, even in strict mode.
+        r = json.loads(log.log_event("CUSTOM", "SOMETHING_NEW"))
+        self.assertEqual(r["cat"], "unknown")
+        self.assertTrue(os.path.exists(os.path.join(log.LOG_DIR, "CUSTOM.txt")))
+
+    def test_shim_boot_after_client_boot_and_dedup(self):
+        log.boot(handle_exit=False)
+        r = json.loads(log.log_event("INFO", "BOOT", "fw=3.0.0 hw=Pi paired=True"))
+        self.assertEqual((r["code"], r["seq"]), ("BOOT_DETAILS", 2))
+        list(api.pair())                                   # client writes PAIRED
+        log.log_event("INFO", "PAIRED", "account=Acme")    # firmware's own copy
+        self.assertEqual(len(self.records("PAIRED")), 1)   # sent once
+        with open(os.path.join(log.LOG_DIR, "INFO.txt")) as f:
+            self.assertIn("account", f.read())              # kept locally
+
+
+class TestStatus(Base):
+    def test_change_only(self):
+        st = status.DeviceStatus()
+        with redirect_stdout(io.StringIO()):
+            st.report({})                                   # first check: OK
+            st.set("DISPLAY_MISSING", expected=2, connected=["HDMI-1"])
+            st.set("DISPLAY_MISSING", expected=2, connected=[])   # no new record
+            st.report({"DISPLAY_MISSING": {"expected": 2, "connected": []},
+                       "TIMING_BOX_MISSING": {"port": "/dev/ttyUSB0"}})
+            self.assertTrue(st.clear("DISPLAY_MISSING"))
+            self.assertFalse(st.clear("DISPLAY_MISSING"))
+            st.set("TIMING_BOX_MISSING", "WARN")              # level change: logged
+            st.report([])
+            st.report([])                                     # nothing new
+        recs = [json.loads(l) for l in log._read_queue()]
+        self.assertEqual([r["code"] for r in recs],
+                         ["STATUS_OK", "DISPLAY_MISSING", "TIMING_BOX_MISSING",
+                          "STATUS_CLEARED", "TIMING_BOX_MISSING", "STATUS_OK"])
+        self.assertEqual(recs[0]["data"], {"cleared": []})
+        self.assertEqual(recs[2]["level"], "ERROR")
+        self.assertEqual(recs[3]["data"]["code"], "DISPLAY_MISSING")
+        self.assertIn("duration_s", recs[3]["data"])
+        self.assertEqual(recs[4]["level"], "WARN")
+        self.assertEqual(recs[5]["data"]["cleared"], ["TIMING_BOX_MISSING"])
+        self.assertTrue(st.ok)
+
+    def test_module_functions(self):
+        with redirect_stdout(io.StringIO()):
+            status.set("GPIO_UNAVAILABLE", pin=17, role="gate")
+            self.assertEqual(status.problems(), {"GPIO_UNAVAILABLE": {"pin": 17, "role": "gate"}})
+            status.clear_all()
+        self.assertTrue(status.ok())
 
 
 class TestCli(Base):

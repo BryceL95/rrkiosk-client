@@ -47,7 +47,7 @@ def cmd_pair(args):
 
     print(f"Pairing {d['device_id']} ({d['type']}, fw {d.get('fw')})")
     try:
-        for state in api.pair():
+        for state in api.pair(method="cli"):
             kind = state[0]
             if kind == "code":
                 left = int(state[2] - time.time())
@@ -86,7 +86,9 @@ def cmd_status(args):
     if d.get("log_dir"):
         from . import log
         log.LOG_DIR = d["log_dir"]
-        print(f"Log queue       {log.queue_length()} lines ({log.queue_file()})")
+        counts = log.queue_counts()
+        v1 = f", {counts['v1']} in the old v1 format" if counts["v1"] else ""
+        print(f"Log queue       {counts['v1'] + counts['v2']} lines{v1} ({log.queue_file()})")
     if d.get("passings_dir"):
         from . import passings
         passings.QUEUE_DIR = d["passings_dir"]

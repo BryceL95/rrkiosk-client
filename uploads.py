@@ -10,13 +10,14 @@ no AWS credentials. Uploads must never block the kiosk or be lost:
      is fixed in the sidecar, so a retry after a reboot never makes a second
      copy on the server.
   3. An item is removed only after a 200/201 whose sha256 matches the file.
-  4. 400, 413 and a sha256 mismatch move it to {queue_dir}/failed/.
+  4. 400, 413 and a sha256 mismatch move it to {queue_dir}/failed/ and log
+     UPLOAD_FAILED (kind, id, reason).
      404 means the endpoint isn't deployed yet: retry every 10 minutes.
 
 Usage:
     from rrkiosk import api, uploads
     uploads.configure(queue_dir="/home/pi/checkin/uploads")
-    uploads.UploadSender(on_failed=log_upload_failed).start()
+    uploads.UploadSender().start()
     uploads.record_upload(
         "signatures", [api.safe_id(comp_day_key), api.safe_id(uid)],
         "/home/pi/checkin/signatures/a3f1c2.png",
@@ -36,7 +37,7 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from . import api
+from . import api, log
 
 QUEUE_DIR = os.path.abspath("uploads")
 SEND_INTERVAL = 2
@@ -219,7 +220,8 @@ class UploadSender(threading.Thread):
 
     on_result(item, status, reply) after each delivered upload (status 201 =
     new, 200 = replaced). on_failed(item, error_code) when an upload is moved
-    to failed/ (log it as UPLOAD_FAILED). Sends only while paired.
+    to failed/; the client already logs UPLOAD_FAILED itself. Sends only
+    while paired.
 
     denied: True after 403 capability_denied (the thread stops; the queue is
     kept; start a new sender later). not_deployed: True while the server
@@ -244,6 +246,8 @@ class UploadSender(threading.Thread):
     def _fail(self, item_id, item, error):
         print(f"UploadSender: {item_id} failed ({error}); moved to {failed_dir()}")
         record = _move_to_failed(item_id, item, error)
+        log._client_event("UPLOAD_FAILED", kind=(item or {}).get("kind"),
+                          id=item_id, reason=error)
         self._callback(self.on_failed, record, error)
 
     def run(self):

@@ -11,7 +11,8 @@ Passings must never be lost:
      reboot reuses it and never creates a duplicate.
   3. Lines are removed from the queue only after a 201 or 202 (202 means the
      server stored it and retries the RaceResult forward itself).
-  4. A 400 moves the batch to passings_failed.txt. Nothing is ever dropped.
+  4. A 400 moves the batch to passings_failed.txt and logs PASSINGS_REJECTED.
+     Nothing is ever dropped. 403 capability_denied logs PASSINGS_DENIED.
 
 Usage:
     from rrkiosk import passings
@@ -27,7 +28,7 @@ import re
 import threading
 from datetime import datetime, timezone
 
-from . import api
+from . import api, log
 
 QUEUE_DIR = os.path.abspath("passings")
 BATCH_SIZE = 500
@@ -254,11 +255,16 @@ class PassingSender(threading.Thread):
                     _move_to_failed(batch, e.code)
                     _drop_head(batch)
                     _clear_pending()
+                    log._client_event("PASSINGS_REJECTED",
+                                      file_id=batch["file_id"],
+                                      count=len(batch["lines"]), error=e.code)
                 elif e.status == 403:
                     # capability_denied: a firmware bug. Keep the queue, stop.
                     print(f"PassingSender: {e.code}: {e.message}. "
                           f"Passings stay queued; not retrying.")
                     self.denied = True
+                    log._client_event("PASSINGS_DENIED",
+                                      file_id=batch["file_id"], error=e.code)
                     return
                 elif e.retry_after:
                     self.stop_event.wait(e.retry_after)
