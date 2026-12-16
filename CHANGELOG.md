@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.0 (2026-12-16)
+- log: format v2. log.event(code, level, msg, **data) writes one JSON record per line (application/x-ndjson) with v, ts, seq, session, device, type, fw, client, level, cat, code, msg, data.
+- codes.json: registry of every log code with category, default level and required data keys, plus the deny-list and the v1-to-v2 mapping (the server reads the same file). Strict mode (RRKIOSK_LOG_STRICT=1) raises on unknown codes or missing keys.
+- log: log_event() kept as a shim that maps v1 calls onto v2 records; a firmware's own BOOT becomes BOOT_DETAILS, and shared codes the client just sent are kept local only.
+- log: the client writes BOOT (seq 1), SHUTDOWN, UPDATE_APPLIED/UPDATE_FAILED (from log.record_update() in the launcher), PAIRED, TOKEN_REVOKED, SETTINGS_CHANGED, SERVER_UNREACHABLE/SERVER_RESTORED, LOG_QUEUE_TRIMMED, LOG_BATCH_REJECTED, PASSINGS_REJECTED, PASSINGS_DENIED and UPLOAD_FAILED.
+- log: secrets and personal data (name, email, location ...) are stripped from every record.
+- log: LogSender sends v2 as application/x-ndjson; v1 lines left in the queue are sent as text/plain in their own batches. The server must accept NDJSON before kiosks bump to this version.
+- status: new rrkiosk.status (Presenter's DeviceStatus, shared) with set(), clear(), report().
+
 ## v1.1.0 (2026-12-15)
 - uploads: new durable upload queue and `UploadSender` thread for files sent to S3 through `PUT /uploads/{kind}/...` (CheckIn signatures; no AWS keys on devices). 404 retries every 10 min; 400, 413 and a SHA-256 mismatch move the file to `failed/`; stops on 403 capability_denied.
 - api: `upload()` (computes `X-Content-SHA256`), `safe_id()` for fileIds and upload path parts, `device_capabilities()` for the optional `capabilities` list in `GET /device`.
