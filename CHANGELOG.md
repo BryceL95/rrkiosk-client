@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3.0 (2026-12-16)
+- log: BOOT logs `branch`, `commit` and `dirty` of the kiosk repo (git in the folder that holds rrkiosk/, or `log.configure(project_dir=...)`); null when git or the repo isn't there. `branch` is `detached` when not on a branch.
+- log: UPDATE_APPLIED carries `branch`; `log.record_update()` reads it from the project (or takes `branch=`).
+- sysinfo: new `git_info(project_dir)`.
+
 ## v1.2.0 (2026-12-16)
 - log: format v2. log.event(code, level, msg, **data) writes one JSON record per line (application/x-ndjson) with v, ts, seq, session, device, type, fw, client, level, cat, code, msg, data.
 - codes.json: registry of every log code with category, default level and required data keys, plus the deny-list and the v1-to-v2 mapping (the server reads the same file). Strict mode (RRKIOSK_LOG_STRICT=1) raises on unknown codes or missing keys.
