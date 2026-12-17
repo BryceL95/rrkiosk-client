@@ -39,10 +39,10 @@
   ],
   "secret_setting_patterns": ["apikey", "token", "secret", "password"],
   "codes": {
-    "BOOT": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": ["hw", "serial", "os", "kernel", "python", "ip", "mac", "paired", "boot_reason", "queue"], "description": "Process start. Always seq 1 of a session; written by the client in log.configure()"},
+    "BOOT": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": ["hw", "serial", "os", "kernel", "python", "ip", "mac", "paired", "boot_reason", "queue", "branch", "commit", "dirty"], "description": "Process start. Always seq 1 of a session; written by the client in log.configure()"},
     "BOOT_DETAILS": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": [], "description": "A v1 firmware's own start-up record, sent through the log_event() shim after the client's BOOT"},
     "SHUTDOWN": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": ["reason", "uptime_s"], "description": "Process stop (SIGTERM, exit or log.shutdown())"},
-    "UPDATE_APPLIED": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": ["from", "to"], "description": "The launcher pulled a change to HEAD; written after the next BOOT"},
+    "UPDATE_APPLIED": {"cat": "lifecycle", "level": "INFO", "devices": ["*"], "data": ["from", "to", "branch"], "description": "The launcher pulled a change to HEAD; written after the next BOOT. branch shows a device moved between branches"},
     "UPDATE_FAILED": {"cat": "lifecycle", "level": "WARN", "devices": ["*"], "data": ["reason", "rolled_back"], "description": "The launcher's update failed; written after the next BOOT"},
 
     "PAIRED": {"cat": "pairing", "level": "INFO", "devices": ["*"], "data": ["account", "method"], "description": "A token was saved, on screen or by rrkiosk pair (method screen or cli)"},

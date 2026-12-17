@@ -16,7 +16,7 @@ print(rrkiosk.__version__)
 | `log` | `event()` (v2 JSON records, a local `{level}.txt` copy, the queue), BOOT/SHUTDOWN, the `log_event()` v1 shim and the `LogSender` thread. See [Logging](#logging) |
 | `status` | Change-only device health: `set()`, `clear()`, `report()` log a problem once when it starts and once when it ends |
 | `codes.json` | The log code registry: category, default level and required `data` keys of every code, the deny-list, and the v1→v2 mapping. The server reads the same file |
-| `sysinfo` | Device facts for BOOT (serial, OS, kernel, IP, MAC, uptime) |
+| `sysinfo` | Device facts for BOOT (serial, OS, kernel, IP, MAC, uptime, and the kiosk repo's git branch, commit and dirty) |
 | `passings` | `record_passing()` (local file first, then a durable queue) and the `PassingSender` thread (Relay, DualSlalom, CheckIn chip files) |
 | `uploads` | `record_upload()` (copies the file into a durable queue) and the `UploadSender` thread: files go to S3 through `PUT /uploads/{kind}/…` (CheckIn signatures) |
 | `tokendir` | `ensure_token_dir()` (for launchers) and `choose_token_file()` |
@@ -75,7 +75,7 @@ log.LogSender().start()
 - **Device ID:** keep the ID the device already sends on the old URLs. Pairing then attaches it to its existing record and its settings carry over. IDs may only contain letters, digits and `-`, up to 32 characters.
 - **Type:** exactly one of `transponder`, `presenter`, `checkin`, `relay`, `dualslalom`.
 - **Log folder:** point `log_dir` at the folder the firmware's current `log_event()` writes `{log_type}.txt` to. If the firmware keeps its own local write, call `log_event(..., local=False)`.
-- **BOOT:** `log.configure()` writes BOOT as record 1 of the session, so call it right after `api.configure()` and before logging anything else. Pass firmware details with `log.configure(..., boot_device={"screens": ["HDMI-1"]})`.
+- **BOOT:** `log.configure()` writes BOOT as record 1 of the session, so call it right after `api.configure()` and before logging anything else. Pass firmware details with `log.configure(..., boot_device={"screens": ["HDMI-1"]})`. BOOT also logs `branch`, `commit` and `dirty` of the kiosk repo, read with git from the folder that holds `rrkiosk/` (pass `project_dir=` if that isn't the repo). They are `null` when git or the repo isn't there.
 
 ### 3. Replace the old calls
 - **`PushStatus()`:** replace it with `settings, changed = api.heartbeat(LOCAL_IP)` every 60 s. Relay passes `file_id=current_file`.
@@ -113,7 +113,7 @@ log.LogSender().start()
   - If that fails, roll back with `git reset --keep <old HEAD>`.
   - Re-exec itself if `launcher.py` changed.
   - Then call `tokendir.ensure_token_dir()`.
-  - After a pull that changed HEAD, call `log.record_update(BASE_DIR, old_head, new_head, client_from, client_to)`; after a failed or rolled-back update, `log.record_update_failed(BASE_DIR, reason, rolled_back)`. The service logs `UPDATE_APPLIED` / `UPDATE_FAILED` right after its next BOOT, and BOOT gets `boot_reason: "update"`.
+  - After a pull that changed HEAD, call `log.record_update(BASE_DIR, old_head, new_head, client_from, client_to)` (it adds the branch `BASE_DIR` is on, so a move from `stable` to `main` shows in the log; pass `branch=` to override); after a failed or rolled-back update, `log.record_update_failed(BASE_DIR, reason, rolled_back)`. The service logs `UPDATE_APPLIED` / `UPDATE_FAILED` right after its next BOOT, and BOOT gets `boot_reason: "update"`.
 
   Copy `update_repo()` from pi-kiosk-presenter.
 - **`install.sh`:** run `git submodule update --init --recursive`, then `source "$PROJECT_DIR/rrkiosk/install/setup.sh"`.

@@ -253,10 +253,20 @@ BOOT is always `seq` 1 of a session. The client fills the common keys; the firmw
 | `queue` | `{"logs":0,"passings":12,"uploads":0}` | Queue lengths at start |
 | `device` | Presenter: `{"screens":["HDMI-1","HDMI-2"]}` | Firmware, optional |
 
+**Branch and commit.** Only Check-in logs the branch today (`branch=` in its BOOT details). Presenter and Check-in show it on screen, and every launcher already reads it, but Presenter and Transponder never log it, and DualSlalom and Relay don’t know it. In v2 the client adds three required BOOT keys, read once at start with `git -C <project>` and left empty when git isn’t available:
+
+| Key | Example | Source |
+| --- | --- | --- |
+| `branch` | `stable` | `git rev-parse --abbrev-ref HEAD`; `detached` when not on a branch |
+| `commit` | `a490300` | `git rev-parse --short HEAD` |
+| `dirty` | `false` | `git status --porcelain` has output (local edits on the device) |
+
+`UPDATE_APPLIED` also carries `branch`, so a device moved from `stable` to `main` shows up in the log.
+
 Example:
 
 ```json
-{"v":2,"seq":1,"level":"INFO","cat":"lifecycle","code":"BOOT","data":{"hw":"Raspberry Pi 4 Model B Rev 1.5","serial":"10000000a1b2c3d4","os":"Raspbian GNU/Linux 12 (bookworm)","ip":"192.168.1.40","paired":true,"boot_reason":"power_on","queue":{"logs":0,"passings":0,"uploads":0},"device":{"screens":["HDMI-1"]}}, "…":"envelope fields"}
+{"v":2,"seq":1,"level":"INFO","cat":"lifecycle","code":"BOOT","data":{"hw":"Raspberry Pi 4 Model B Rev 1.5","serial":"10000000a1b2c3d4","os":"Raspbian GNU/Linux 12 (bookworm)","ip":"192.168.1.40","paired":true,"boot_reason":"power_on","queue":{"logs":0,"passings":0,"uploads":0},"branch":"stable","commit":"a490300","dirty":false,"device":{"screens":["HDMI-1"]}}, "…":"envelope fields"}
 ```
 
 ### SETTINGS\_CHANGED

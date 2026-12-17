@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,7 +31,7 @@ rrkiosk = importlib.util.module_from_spec(_spec)
 sys.modules["rrkiosk"] = rrkiosk
 _spec.loader.exec_module(rrkiosk)
 
-from rrkiosk import api, log, passings, status, uploads, cli  # noqa: E402
+from rrkiosk import api, log, passings, status, uploads, cli, sysinfo  # noqa: E402
 
 TOKEN = "rrk_q3Zk8Tb1SECRETSECRETSECRET"
 DEVICE = "K-0147"
@@ -277,7 +278,9 @@ class Base(unittest.TestCase):
         passings.SEND_INTERVAL = 0.1
         log._new_session()
         log.configure(log_dir=os.path.join(self.work, "logs"), boot=False,
-                      handle_exit=False, strict=True)
+                      handle_exit=False, strict=True,
+                      project_dir=self.work)     # not a git repo
+
         passings.configure(queue_dir=os.path.join(self.work, "passings"))
         passings.BATCH_SIZE = 500
         uploads.SEND_INTERVAL = 0.1
@@ -307,6 +310,24 @@ class Base(unittest.TestCase):
         """v2 records waiting in the log queue (optionally one code)."""
         out = [json.loads(l) for l in log._read_queue() if l.startswith("{")]
         return [r for r in out if code is None or r["code"] == code]
+
+    def make_repo(self, branch="stable", repo=None):
+        """A git repo with one commit on `branch`, for the BOOT git keys."""
+        repo = repo or os.path.join(self.work, "kiosk")
+        os.makedirs(repo, exist_ok=True)
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t",
+                 "-c", "commit.gpgsign=false", *args],
+                check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q", "-b", branch)
+        with open(os.path.join(repo, "a.txt"), "w") as f:
+            f.write("a\n")
+        git("add", "a.txt")
+        git("commit", "-q", "-m", "first")
+        return repo, git
 
     def wait_for(self, cond, timeout=15):
         end = time.time() + timeout
@@ -855,9 +876,48 @@ class TestLogV2(Base):
         self.assertEqual(r["data"]["boot_reason"], "update")
         upd = self.records()[1]
         self.assertEqual((upd["seq"], upd["code"]), (2, "UPDATE_APPLIED"))
-        self.assertEqual(upd["data"], {"from": "abc123", "to": "def456",
+        self.assertEqual(upd["data"], {"from": "abc123", "to": "def456", "branch": None,
                                        "client_from": "1.1.0", "client_to": "1.2.0"})
         self.assertFalse(os.path.exists(log.update_marker_path()))
+
+    def test_boot_git_keys(self):
+        repo, git = self.make_repo("stable")
+        log.PROJECT_DIR = repo
+        r = log.boot(handle_exit=False)
+        self.assertEqual(r["data"]["branch"], "stable")
+        self.assertEqual(r["data"]["commit"], git("rev-parse", "--short", "HEAD"))
+        self.assertIs(r["data"]["dirty"], False)
+
+    def test_boot_git_keys_empty_without_repo(self):
+        r = log.boot(handle_exit=False)              # PROJECT_DIR is no repo
+        self.assertEqual({k: r["data"][k] for k in ("branch", "commit", "dirty")},
+                         {"branch": None, "commit": None, "dirty": None})
+        self.assertEqual(sysinfo.git_info(os.path.join(self.work, "missing")),
+                         {"branch": None, "commit": None, "dirty": None})
+
+    def test_git_info_dirty_and_detached(self):
+        repo, git = self.make_repo("main")
+        with open(os.path.join(repo, "a.txt"), "w") as f:
+            f.write("local edit\n")
+        self.assertEqual(sysinfo.git_info(repo),
+                         {"branch": "main", "commit": git("rev-parse", "--short", "HEAD"),
+                          "dirty": True})
+        git("checkout", "-q", "--", "a.txt")
+        git("checkout", "-q", "--detach")
+        info = sysinfo.git_info(repo)
+        self.assertEqual((info["branch"], info["dirty"]), ("detached", False))
+
+    def test_update_applied_carries_branch(self):
+        project = os.path.dirname(api.TOKEN_FILE)   # the marker sits here
+        self.make_repo("main", repo=project)
+        log.record_update(project, "abc123", "def456")   # branch read from git
+        log.boot(handle_exit=False)
+        self.assertEqual(self.records("UPDATE_APPLIED")[0]["data"]["branch"], "main")
+
+        log._new_session()
+        log.record_update(project, "def456", "0a1b2c", branch="stable")
+        log.boot(handle_exit=False)
+        self.assertEqual(self.records("UPDATE_APPLIED")[-1]["data"]["branch"], "stable")
 
     def test_update_failed_and_shutdown(self):
         project = os.path.dirname(api.TOKEN_FILE)

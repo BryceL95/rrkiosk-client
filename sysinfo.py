@@ -5,8 +5,12 @@ Every function is best effort: it returns None (never raises) when a value
 can't be read, e.g. when the tests run on a PC instead of a Pi.
 """
 
+import os
 import platform
 import socket
+import subprocess
+
+GIT_TIMEOUT = 5
 
 
 def _read(path):
@@ -80,3 +84,37 @@ def system_uptime():
         return float(text.split()[0]) if text else None
     except (ValueError, IndexError):
         return None
+
+
+def _git(project_dir, *args):
+    """Output of one git command in project_dir, or None."""
+    try:
+        out = subprocess.run(
+            # safe.directory: the service may run as another user than the
+            # owner of the checkout, and git then refuses to read it.
+            ["git", "-c", f"safe.directory={project_dir}", "-C", project_dir,
+             *args],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def git_info(project_dir):
+    """
+    branch, commit and dirty of the kiosk checkout, each None when git or
+    the repo isn't there. branch is "detached" when not on a branch; dirty
+    is True when git status --porcelain has output (local edits).
+    """
+    info = {"branch": None, "commit": None, "dirty": None}
+    if not project_dir or not os.path.isdir(project_dir):
+        return info
+    commit = _git(project_dir, "rev-parse", "--short", "HEAD")
+    if not commit:
+        return info
+    branch = _git(project_dir, "rev-parse", "--abbrev-ref", "HEAD")
+    status = _git(project_dir, "status", "--porcelain")
+    info["commit"] = commit
+    info["branch"] = "detached" if branch == "HEAD" else (branch or None)
+    info["dirty"] = None if status is None else bool(status)
+    return info

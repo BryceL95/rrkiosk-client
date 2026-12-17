@@ -43,6 +43,9 @@ from . import __version__, api, sysinfo, tokendir
 ENVELOPE_VERSION = 2
 
 LOG_DIR = os.path.abspath("logs")
+# The kiosk repo: rrkiosk is its submodule at <project>/rrkiosk. BOOT reads
+# branch, commit and dirty from it with git.
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUEUE_NAME = "queue.txt"
 QUEUE_CAP = 50000
 BATCH_SIZE = 100
@@ -117,7 +120,7 @@ def code_info(code):
 # ---------------------------------------------------------------------------
 
 def configure(log_dir=None, queue_cap=None, boot=True, boot_device=None,
-              handle_exit=True, strict=None):
+              handle_exit=True, strict=None, project_dir=None):
     """
     Set the log folder and write BOOT (seq 1 of this session).
 
@@ -126,11 +129,14 @@ def configure(log_dir=None, queue_cap=None, boot=True, boot_device=None,
     leaves BOOT to a later log.boot() call. handle_exit: write SHUTDOWN on
     exit and on SIGTERM (only if the firmware has no SIGTERM handler).
     strict: raise on unknown codes / missing data keys (default from
-    RRKIOSK_LOG_STRICT).
+    RRKIOSK_LOG_STRICT). project_dir: the kiosk repo whose branch, commit
+    and dirty BOOT logs (default: the folder that holds rrkiosk/).
     """
-    global LOG_DIR, QUEUE_CAP, STRICT, _active
+    global LOG_DIR, QUEUE_CAP, STRICT, PROJECT_DIR, _active
     if log_dir:
         LOG_DIR = os.path.abspath(log_dir)
+    if project_dir:
+        PROJECT_DIR = os.path.abspath(project_dir)
     if queue_cap:
         QUEUE_CAP = int(queue_cap)
     if strict is not None:
@@ -360,6 +366,7 @@ def boot(device=None, handle_exit=True):
     else:
         boot_reason = "service_restart"
 
+    git = sysinfo.git_info(PROJECT_DIR)
     data = {
         "hw": api.DEVICE_HW,
         "serial": sysinfo.serial(),
@@ -371,6 +378,9 @@ def boot(device=None, handle_exit=True):
         "paired": api.has_token(),
         "boot_reason": boot_reason,
         "queue": _queue_lengths(),
+        "branch": git["branch"],
+        "commit": git["commit"],
+        "dirty": git["dirty"],
     }
     if device:
         data["device"] = device
@@ -383,6 +393,7 @@ def boot(device=None, handle_exit=True):
             fields.setdefault("rolled_back", False)
             _client_event("UPDATE_FAILED", **fields)
         else:
+            fields.setdefault("branch", git["branch"])    # marker from an older client
             _client_event("UPDATE_APPLIED", **{"from": None, "to": None, **fields})
 
     if handle_exit:
@@ -440,14 +451,17 @@ def _write_marker(project_dir, marker):
 
 
 def record_update(project_dir, from_rev, to_rev, client_from=None,
-                  client_to=None):
+                  client_to=None, branch=None):
     """
     For launchers, after a pull that changed HEAD: the service logs
     UPDATE_APPLIED right after its next BOOT (and BOOT has boot_reason
-    "update"). Needs no configure().
+    "update"). Needs no configure(). branch defaults to the branch
+    project_dir is on now, so a move from stable to main shows in the log.
     """
+    if branch is None:
+        branch = sysinfo.git_info(project_dir)["branch"]
     return _write_marker(project_dir, {
-        "from": from_rev, "to": to_rev,
+        "from": from_rev, "to": to_rev, "branch": branch,
         "client_from": client_from, "client_to": client_to})
 
 
