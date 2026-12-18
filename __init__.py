@@ -8,6 +8,6 @@ Mounted as a git submodule at <kiosk repo>/rrkiosk/ in every kiosk firmware
     log.event("PAGE_LOADED", screen=1, url=url)
 """
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from . import api, log, passings, status, tokendir, uploads  # noqa: E402,F401

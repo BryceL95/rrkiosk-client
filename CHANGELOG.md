@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.4.0 (2026-12-18)
+- api: `heartbeat(ip, file_id=None, extra=None)`: `extra` is merged into the body (the Relay's `ports`, `clock` and `settings_applied`). The client's own fields (fw, hw, ip, timestamp, fileID) are never overwritten.
+- codes.json: `ACTION_DONE`, `TIMER_POWERED_ON`, `TIMER_SYNCED`, `TIMER_SYNC_SKIPPED`, `TIMER_OFFSET_HIGH`, `CLOCK_SYNCED`, `CLOCK_UNSYNCED` (pi-kiosk-relay `docs/remote-settings-plan.md`). The server reads the same file.
+
 ## v1.3.0 (2026-12-16)
 - log: BOOT logs `branch`, `commit` and `dirty` of the kiosk repo (git in the folder that holds rrkiosk/, or `log.configure(project_dir=...)`); null when git or the repo isn't there. `branch` is `detached` when not on a branch.
 - log: UPDATE_APPLIED carries `branch`; `log.record_update()` reads it from the project (or takes `branch=`).
