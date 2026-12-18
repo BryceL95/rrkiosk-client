@@ -68,6 +68,7 @@ class Mock:
         self.mismatch_once = False      # 403 device_mismatch once
         self.log_ctypes = []            # Content-Type of each POST /logs
         self.reject_logs = 0            # reply 400 to this many log batches
+        self.heartbeats = []            # bodies of POST /heartbeat
 
 
 M = Mock()
@@ -162,6 +163,7 @@ class Handler(BaseHTTPRequestHandler):
             j = json.loads(body)
             if not {"fw", "hw", "ip", "timestamp"} <= set(j) or "deviceID" in j:
                 return self._err(400, "bad_request")
+            M.heartbeats.append(j)
             if self.headers.get("If-None-Match") == M.etag:
                 return self._send(304)
             return self._send(200, {"settings": M.settings,
@@ -375,6 +377,17 @@ class TestApi(Base):
         self.assertEqual(s, s2)
         self.assertEqual(M.headers[-1]["If-None-Match"], '"v1"')
         self.assertEqual(api.load_cached_settings(), (s, '"v1"'))
+
+    def test_heartbeat_extra_fields(self):
+        self.give_token()
+        api.heartbeat("1.2.3.4", file_id="7",
+                      extra={"ports": [{"key": "usb1-1.2"}], "ip": "spoofed",
+                             "fw": "0.0.0"})
+        body = M.heartbeats[-1]
+        self.assertEqual(body["ports"], [{"key": "usb1-1.2"}])
+        self.assertEqual(body["ip"], "1.2.3.4")         # the client's own wins
+        self.assertEqual(body["fileID"], "7")
+        self.assertNotEqual(body["fw"], "0.0.0")
 
     def test_device_mismatch(self):
         self.give_token()

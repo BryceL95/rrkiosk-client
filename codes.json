@@ -100,7 +100,14 @@
     "GATE_RESET": {"cat": "activity", "level": "INFO", "devices": ["dualslalom"], "data": ["outcome"], "description": "Gate reset finished; outcome complete or aborted"},
     "PASSING_RECORDED": {"cat": "activity", "level": "INFO", "devices": ["dualslalom", "relay"], "data": ["file_id"], "description": "A passing was stored and queued"},
     "PASSING_PARSE_FAILED": {"cat": "activity", "level": "WARN", "devices": ["relay"], "data": ["raw"], "description": "A line from the timing box could not be parsed"},
-    "FILE_STARTED": {"cat": "activity", "level": "INFO", "devices": ["relay"], "data": ["file_id"], "description": "A new passings file was started"}
+    "FILE_STARTED": {"cat": "activity", "level": "INFO", "devices": ["relay"], "data": ["file_id"], "description": "A new passings file was started"},
+    "ACTION_DONE": {"cat": "config", "level": "INFO", "devices": ["relay"], "data": ["id", "result"], "description": "A one-off action from the settings (actions) was run once; result done, skipped, failed or expired, with msg"},
+    "TIMER_POWERED_ON": {"cat": "hardware", "level": "INFO", "devices": ["relay"], "data": ["port", "device"], "description": "A Summit timer sent its power-up frames: its stored records were erased"},
+    "TIMER_SYNCED": {"cat": "hardware", "level": "INFO", "devices": ["relay"], "data": ["port", "device", "method", "sent"], "description": "The relay set a Summit timer's clock (SY or SYO); step_ms when known"},
+    "TIMER_SYNC_SKIPPED": {"cat": "hardware", "level": "WARN", "devices": ["relay"], "data": ["port", "reason"], "description": "A timer sync was not sent (Pi clock not synced, not quiet, step too large)"},
+    "TIMER_OFFSET_HIGH": {"cat": "hardware", "level": "WARN", "devices": ["relay"], "data": ["port", "device", "offset_ms"], "description": "A Summit timer's clock differs from the Pi's by more than summit_offset_warn_ms (logged once until it is back under)"},
+    "CLOCK_SYNCED": {"cat": "hardware", "level": "INFO", "devices": ["relay"], "data": ["source"], "description": "The Pi clock is synced (NTP/GPS), with error_ms when known"},
+    "CLOCK_UNSYNCED": {"cat": "hardware", "level": "WARN", "devices": ["relay"], "data": ["source"], "description": "The Pi clock is not synced, or its error is above clock_max_error_ms: no timer is synced from it"}
   },
   "legacy": {
     "description": "How log_event() (v1) records map onto v2. The client shim and the server's v1 converter both use this table",

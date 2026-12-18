@@ -509,14 +509,26 @@ def _etag_header():
 # Heartbeat / settings / logs / passings
 # ---------------------------------------------------------------------------
 
-def heartbeat(ip, file_id=None):
-    """POST /heartbeat. Returns (settings, changed)."""
-    body = {
+# Heartbeat fields the client sets itself; extra= can't replace them.
+_HEARTBEAT_OWN = ("fw", "hw", "ip", "timestamp", "fileID")
+
+
+def heartbeat(ip, file_id=None, extra=None):
+    """
+    POST /heartbeat. Returns (settings, changed).
+
+    extra: a dict of firmware fields merged into the body (the Relay's
+    ports, clock, settings_applied). The server ignores fields it does not
+    know. Keys the client sets itself (fw, hw, ip, timestamp, fileID) are
+    not overwritten.
+    """
+    body = {k: v for k, v in (extra or {}).items() if k not in _HEARTBEAT_OWN}
+    body.update({
         "fw": DEVICE_FW,
         "hw": DEVICE_HW,
         "ip": ip,
         "timestamp": time.time(),
-    }
+    })
     if file_id is not None:
         body["fileID"] = file_id
     try:
